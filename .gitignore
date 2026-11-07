@@ -1,0 +1,14 @@
+# 本地环境变量及密钥
+.env
+.env.*
+!.env.example
+
+# Python 运行时缓存
+__pycache__/
+*.py[cod]
+
+# 编辑器和本地临时文件
+.venv/
+.idea/
+.vscode/
+*.log
