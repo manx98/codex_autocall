@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-# 每天执行 Codex 的本地时间，可配置多个时间点（24 小时制）。
+# 未设置 RUN_TIMES 环境变量时，每天执行 Codex 的默认本地时间（24 小时制）。
 RUN_TIMES = ["05:00", "10:05", "15:10", "20:15"]
 
 PROXY = "http://127.0.0.1:10809"
@@ -113,6 +113,14 @@ def parse_run_times(values):
     return sorted(times)
 
 
+def get_configured_run_times():
+    """优先使用 RUN_TIMES 环境变量，未配置时使用代码内的默认时间。"""
+    configured = os.environ.get("RUN_TIMES")
+    if configured is None:
+        return parse_run_times(RUN_TIMES)
+    return parse_run_times([value.strip() for value in configured.split(",")])
+
+
 def get_next_run(now, run_times):
     """找到严格晚于当前时刻的下一个执行时间。"""
     for day_offset in (0, 1):
@@ -127,7 +135,7 @@ def get_next_run(now, run_times):
 
 def main():
     load_local_env()
-    run_times = parse_run_times(RUN_TIMES)
+    run_times = get_configured_run_times()
     print("Daily schedule: " + ", ".join(f"{h:02d}:{m:02d}" for h, m in run_times))
 
     while True:
