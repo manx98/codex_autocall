@@ -56,7 +56,7 @@ def run_codex():
         "codex",
         "exec",
         "--model",
-        "gpt-5.6-luna",
+        "gpt-6.1-sol",
         "--config",
         'model_reasoning_effort="low"',
         "--ephemeral",

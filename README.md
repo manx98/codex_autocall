@@ -8,7 +8,7 @@
 - 已安装并配置好 `codex` 命令，且运行服务的用户可以调用它。
 - 使用 systemd 用户服务的安装方式时，需要系统支持 `systemctl --user`。
 
-无需安装额外 Python 第三方依赖。脚本当前执行的 Codex 命令和代理地址分别定义在 `refresh_useage.py` 的 `run_codex()` 和 `PROXY` 中，默认代理为 `http://127.0.0.1:10809`，请确认该地址对当前机器可用。
+无需安装额外 Python 第三方依赖。脚本当前执行的 Codex 命令和代理地址分别定义在 `refresh_useage.py` 的 `run_codex()` 和 `PROXY` 中。默认使用 `gpt-6.1-sol` 模型及其最低推理档位 `low`，提示词为 `Hi`，代理地址为 `http://127.0.0.1:10809`，请确认该地址对当前机器可用。
 
 ## 配置执行时间
 
