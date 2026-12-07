@@ -12,3 +12,6 @@ __pycache__/
 .idea/
 .vscode/
 *.log
+
+# 配额触发去重状态及进程锁
+.autocall-state.*
