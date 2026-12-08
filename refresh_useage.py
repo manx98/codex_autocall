@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import math
 import os
 import queue
 import re
@@ -16,9 +17,13 @@ from pathlib import Path
 RUN_WINDOWS = "05:00-23:00"
 POLL_SECONDS = 60
 RPC_TIMEOUT = 30
+RUN_TIMEOUT = 180
 RESET_DELAY = 5
 RESET_GRACE = 120
 MERGE_SECONDS = 60
+RESET_COOLDOWN = 5 * 60 * 60
+RETRY_INITIAL = 60
+RETRY_MAX = 60 * 60
 QUOTA_WINDOWS = {300: "5h", 10080: "weekly"}
 STATE_PATH = Path(__file__).resolve().with_name(".autocall-state.json")
 
@@ -79,7 +84,7 @@ def run_codex():
         result = subprocess.run(
             cmd,
             env=codex_env(),
-            timeout=180,
+            timeout=RUN_TIMEOUT,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -274,11 +279,46 @@ def load_last_attempts(path):
     return attempts
 
 
-def save_attempts(path, attempts):
+def load_reset_control(path):
+    control = {"last_success": 0, "failures": 0, "retry_at": 0}
+    if path.exists():
+        raw = json.loads(path.read_text(encoding="utf-8")).get("reset_control", {})
+        if not isinstance(raw, dict) or any(
+            type(v) is not int or v < 0 for v in raw.values()
+        ):
+            raise ValueError("无效的重置控制状态")
+        for key in control:
+            control[key] = raw.get(key, 0)
+    return control
+
+
+def retry_delay(failures):
+    return min(RETRY_MAX, RETRY_INITIAL * 2 ** min(max(failures - 1, 0), 16))
+
+
+def observe_reset_times(history, resets):
+    """每个配额独立保存最近三次连续有效检查，缺失则清空。"""
+    changed = []
+    for duration in QUOTA_WINDOWS:
+        if duration not in resets:
+            history.pop(duration, None)
+            continue
+        samples = history.setdefault(duration, [])
+        samples.append(resets[duration])
+        del samples[:-3]
+        if len(samples) == 3 and len(set(samples)) == 3:
+            changed.append(duration)
+    return changed
+
+
+def save_attempts(path, attempts, control=None):
     # 合并执行时一次原子写入两种配额的状态，避免重启后重复消耗。
     temp = path.with_suffix(".tmp")
     with temp.open("w", encoding="utf-8") as f:
-        json.dump({"last_attempts": attempts}, f)
+        data = {"last_attempts": attempts}
+        if control is not None:
+            data["reset_control"] = control
+        json.dump(data, f)
         f.flush()
         os.fsync(f.fileno())
     os.replace(temp, path)
@@ -313,32 +353,60 @@ def main():
 
 def schedule(windows, poll, limit_id):
     attempts = load_last_attempts(STATE_PATH)
+    control = load_reset_control(STATE_PATH)
     pending = {}
+    history = {}
+    changed = []
     next_poll = 0
     last_report = None
     while True:
         now = time.time()
-        group = next_group(pending, now, windows, attempts)
+        cooling = bool(control["last_success"] and
+                       now < control["last_success"] + RESET_COOLDOWN)
+        retrying = control["failures"] > 0
+        allowed = in_windows(now, windows)
+        group = next_group(pending, now, windows, attempts) if not cooling and not retrying else {}
         target = max(group.values()) + RESET_DELAY if group else None
-        if group and all(eligible(reset, now, windows, attempts.get(duration, 0))
-                         for duration, reset in group.items()):
-            attempts.update(group)
-            save_attempts(STATE_PATH, attempts)
-            print("Quota reset reached: " + ", ".join(
-                f"{QUOTA_WINDOWS[duration]}={fmt(reset)}"
-                for duration, reset in sorted(group.items())
-            ) + (" (merged)" if len(group) > 1 else ""))
-            for duration in group:
-                pending.pop(duration, None)
-            if not run_codex():
-                print("Codex 调用失败；为避免重复消耗，同一刷新点不再重试")
-            # 执行后立即刷新计划，剩余待执行点也重新确认。
+        due = group and all(eligible(reset, now, windows, attempts.get(duration, 0))
+                            for duration, reset in group.items())
+        retry_due = retrying and now >= control["retry_at"] and bool(pending)
+        if allowed and not cooling and (retry_due if retrying else (due or changed)):
+            if retrying:
+                print(f"Retrying Codex reset after {control['failures']} failed attempt(s)")
+            elif due:
+                print("Quota reset reached: " + ", ".join(
+                    f"{QUOTA_WINDOWS[duration]}={fmt(reset)}"
+                    for duration, reset in sorted(group.items())
+                ) + (" (merged)" if len(group) > 1 else ""))
+            else:
+                print("Quota reset changed three consecutive checks: " + ", ".join(
+                    f"{QUOTA_WINDOWS[d]}=" + " / ".join(fmt(t) for t in history[d])
+                    for d in changed
+                ))
+            if due:
+                attempts.update(group)
+            # 先记录一次待确认的尝试。进程意外退出后也不会立即重复调用。
+            control["failures"] += 1
+            delay = retry_delay(control["failures"])
+            control["retry_at"] = math.ceil(now) + RUN_TIMEOUT + delay
+            save_attempts(STATE_PATH, attempts, control)
+            success = run_codex()
+            finished = math.ceil(time.time())
+            if success:
+                control.update(last_success=finished, failures=0, retry_at=0)
+                print(f"Codex 重置触发成功，冷却至 {fmt(finished + RESET_COOLDOWN)}")
+            else:
+                control["retry_at"] = finished + delay
+                print(f"Codex 重置触发失败，第 {control['failures']} 次失败；"
+                      f"退避 {delay} 秒，最早重试 {fmt(control['retry_at'])}")
+            save_attempts(STATE_PATH, attempts, control)
             pending = {}
+            history.clear()
+            changed = []
             next_poll = time.monotonic()
             continue
 
-        # 合并组从最早刷新点前开始停止查询，避免前一个刷新点已过后
-        # 接口返回新时间或空值，导致合并计划被提前拆散。
+        # 正常到期触发仍保留合并窗口保护；冷却和退避期间继续只读查询。
         near_reset = (
             group and now < target
             and min(group.values()) + RESET_DELAY - now <= RPC_TIMEOUT + 5
@@ -352,20 +420,34 @@ def schedule(windows, poll, limit_id):
                         if reset is None:
                             print(f"Quota reset [{label}]: unavailable")
                         else:
-                            allowed = in_windows(reset, windows) and in_windows(reset + RESET_DELAY, windows)
+                            within = in_windows(reset, windows) and in_windows(reset + RESET_DELAY, windows)
                             print(f"Quota reset [{label}]: {fmt(reset)}; "
-                                  f"{'within window' if allowed else 'outside window, skip'}")
+                                  f"{'within window' if within else 'outside window, skip'}")
                     last_report = pending.copy()
+                checked_at = time.time()
+                if (not retrying and in_windows(checked_at, windows) and
+                        (not control["last_success"] or checked_at >= control["last_success"] + RESET_COOLDOWN)):
+                    changed = observe_reset_times(history, pending)
+                else:
+                    history.clear()
+                    changed = []
             except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
                 pending = {}
+                history.clear()
+                changed = []
                 last_report = None
                 print(f"配额查询失败，不执行 Codex: {exc}")
             next_poll = time.monotonic() + poll
             continue
 
+        if not allowed:
+            history.clear()
+            changed = []
         wait = max(0.1, next_poll - time.monotonic())
         if target is not None and target > now:
             wait = min(wait if not near_reset else RPC_TIMEOUT, target - now)
+        if retrying and control["retry_at"] > now:
+            wait = min(wait, control["retry_at"] - now)
         time.sleep(min(wait, 10))
 
 
